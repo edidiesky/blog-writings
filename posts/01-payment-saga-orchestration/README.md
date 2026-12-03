@@ -258,21 +258,25 @@ Saga Schema:
 CREATE TABLE IF NOT EXISTS saga_instances (
     id               UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     saga_type        TEXT NOT NULL,
-    status           TEXT NOT NULL DEFAULT 'running' CHECK (status IN ('running','completed','compensating','compensated','failed')),
+    status           TEXT NOT NULL DEFAULT 'running'
+      CHECK (status IN ('running','awaiting_webhook','completed',
+                        'compensating','compensated','failed')),
     current_step     INT NOT NULL DEFAULT 0,
     context          JSONB NOT NULL DEFAULT '{}',
     booking_id       UUID,
     created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
     claimed_by       UUID,
+    claim_version    INT NOT NULL DEFAULT 0,
     lease_expires_at TIMESTAMPTZ,
-    idempotency_key UUID,
-    last_error UUID,
+    idempotency_key  UUID,
+    last_error       TEXT,
     forward_attempts INT NOT NULL DEFAULT 0
 );
 CREATE UNIQUE INDEX IF NOT EXISTS uq_saga_instances_active_booking
   ON saga_instances (saga_type, booking_id)
-  WHERE booking_id IS NOT NULL AND status IN ('running', 'compensating');
+  WHERE booking_id IS NOT NULL
+    AND status IN ('running', 'awaiting_webhook', 'compensating');
 
 ```
 
@@ -430,18 +434,101 @@ For us to resolve it, we can also follow these steps:
    So If the update returns no row, someone else owns the saga and this instance backs off. During long steps, such as a slow provider call, the running instance extends its lease with a heartbeat. If the instance dies, the heartbeat stops and the lease expires. This fixes the stuck "running forever" row, because a dead runner can now be told apart from a live one.
 2. A little caveat here, some the Sagas operation crashes the process is running which for example can be an out-of-memory error on a bad payload. So even if we reclaim it dynamically via a lease it will be repeating often. So what we can do is to track the number of attempts it has been retried: forward_attempts. So once the forward_attempts maxed out the maximum capacity of retries, we will move it to a dead letter queue and step the Saga retries.
 
+### When the payment succeeds and still then the orchestrator crashes
+Before we wrap up the failure scenerio, there is one fialure scenerio that i think deserves our attention. So here is how the failure do play out:
+The Payment has already been completed, and the Orchestrator dies not recording the step fact immediately after the money movement has been recorded already. 
+
+So let us visualize it rightly with John flow:
+1. John completes his Payment after the redirection, and the webhook payment completed notification has been sent
+2. The <mark>Payment-service</mark> will verify the webhook. In one transaction, it will also mark the payment paid, writes the ledger entries, writes an outbox row, and then returns 200 to the provider.
+3. The outbox worker  will proceed to then deliver a "payment succeeded" message to orchestrator A.
+4. Orchestrator A definitely picks it up, and then crashes before it can save current_step = 2.
+
+#### The system now disagrees with itself:
+1. <mark>Payment-service</mark> will believe it has marked the payment as completed, and also the ledger has been written
+2. <mark>Saga</mark> is still al step 1, still waiting payment (awaiting_webhook)
+3. <mark>Booking-service</mark> is still on pending_payment, so John paid but has no confirmed stay, no confirmed receipt, or notification
+
+Well, you might be expecting the provider to send the webhook again, but it will not since it has already received a 200, so as far as the provider is concerned, the job is done. If a duplicate webhook does arrive, the unique event ID from Case 2 drops it. So we cannot depend on the provider to rescue us. The saga has to move forward by itself.
+
+##### How the saga recovers
+Three things it will always push forward, and they all lead to the same logic:
+
+1. The message is always redelivered by the outbox worker. The orchestrator acknowledges the outbox message only after it has saved the step. Since orchestrator A crashed before saving, the broker never got the ack, and it delivers the message to another instance for reprocessing.
+2. The sweeper reclaims the saga. When orchestrator A's lease has expired, the sweeper claims the saga and runs it from current_step = 1. Before waiting any longer, it checks whether a payment signal was recorded.
+3. Reconciliation. If a saga has been in awaiting_webhook for, let say, longer than the set time, the sweeper asks the payment-service for the payment's real status. This covers a lost message and a webhook that never arrived.
+
+##### Every step can safely run twice (idempotent by default)
+
+The replacement orchestrator does not know how far the crashed one got, so every step follows the same rule:
+
+1. It looks in the saga's context for this step's result. If it is there, it will skip to the next step.
+2. If not, call the downstream service with a key derived from the saga and the step, for example hash(saga_id, 'confirm_booking'). If the crashed orchestrator already made this call, the downstream service recognises the key and returns the stored result. It does not act twice.
+3. Save the result and move to the next step in one write:
+
+The two checks we have covered so far has two different crash points:
+
+1. Crash after the result is saved: the saved result in context makes the replacement skip the step.
+2. Crash before the result is saved (the case above): the derived key makes the replay return the same result, and the booking confirmation does not run twice, because confirming an already confirmed booking changes nothing.
+
+
+So definitely the work has the potential of running more than once, but its effect happens once. So, John ends up with one payment, one confirmed booking and one saga that completes.
+
+
 ## Tradeoffs
 
 So we are nearly at the close of this article. Every choice choosen for this design gives us a guarantee, but also in turn we are being charged for it somewhere else. When we split the system into services, it truly gave us independent deployments but in turn we had to pay the cost of shared transaction. Our orchestration made the flow easy to debug and set up, but we also have to ensure that the orchestrator service also stays alive
 
-| Decision I am making | What we are to gain | What we are going to pay |
-| --- | --- | --- |
-| Choosing Saga instead of a distributed transaction | Services will still stay independently deployable, with no cross-service locks | No atomic rollback or strong consistency. We will be writing compensations and accept eventual consistency |
-| Outbox pattern with a polling worker | Database writes and event publishing can't diverge due to dual write failures | Extra latency will definitely come from polling. we will have an extra table to clean up, and a relay worker to run and monitor |
-| Choosing Orchestration instead of choreography | The flow lives in one place, so it's easy to follow, observe and debug | A lot of failure handling: we need to provision leases, a sweeper and its own recovery story |
-| Time-boxed holds (10 minutes) | Unpaid rooms return to inventory automatically | Slow but legitimate payers can lose their room, so we need a late-payment policy |
+1. **Saga instead of a distributed transaction**
 
-Every guarantee in this design is bought with extra state, extra workers or extra code. We chose to pay for correctness over simplicity because the system moves money.
+   Let us start with the biggest decision. In a Saga, each service commits its own local ACID transaction. If a later step fails, the orchestrator runs compensating actions for the steps that already committed, like releasing the hold or refunding the payment. No lock is held across services.
+
+   Now you might ask: why not just use a distributed transaction and get an atomic commit across the services? There are two classic options, and both give us trouble.
+
+   ### Why not two-phase commit (2PC)?
+
+   In 2PC, a coordinator asks every participant (the payment-service, the booking-service and so on) to prepare. Each one writes its changes to disk, takes its locks and votes yes. Only when everyone has voted does the coordinator tell them all to commit. That gives us an atomic commit across services, but it costs us in three ways.
+
+   1. **Blocking and a single point of failure.** If the coordinator crashes after the participants have voted but before it sends the decision, they are stuck. They cannot commit or abort on their own, so they keep holding their locks until the coordinator comes back. In Postgres it gets worse, because a prepared transaction survives a crash and stays open until somebody commits or rolls it back. [Postgres's own documentation](https://www.postgresql.org/docs/current/sql-prepare-transaction.html) warns that leaving transactions prepared for a long time gets in the way of `VACUUM`, and that they keep their locks the whole time.
+   2. **Latency and availability.** Every transaction needs two network round trips, forced disk writes at each phase, and locks held through all of it. So the transaction is only as fast as the slowest participant, and it can only commit when every participant is up. With several services, the availability we end up with is the product of all of theirs.
+   3. **The payment provider cannot take part.** Paystack, Stripe and Flutterwave give us HTTP APIs with no prepare phase, so we cannot enlist them in a 2PC. For a payment flow, this alone settles the argument.
+
+   ### Why not three-phase commit (3PC)?
+
+   3PC tries to fix the blocking problem by adding a pre-commit phase. After everyone votes yes, the coordinator first tells the participants that the decision is to commit, and they acknowledge it. Only then does the actual commit happen. The idea is that if the coordinator dies, the participants can time out and make progress without waiting for it. But it pays for this with another round trip, so the latency gets worse. It also assumes the network behaves, with bounded delays and no partitions, and real networks do not always cooperate. That is why you rarely see it in practice.
+
+   ### Does a Saga not have a single point of failure too?
+
+   Fair question, since the orchestrator is a coordinator as well. The difference is what it holds when it crashes. A crashed 2PC coordinator leaves its participants blocked with their locks held. A crashed orchestrator leaves no locks at all, and its progress is already stored in the saga table. Another instance claims the saga through the lease and the sweeper, and carries on, as we saw in Case 6.
+
+   **What we gain:** Booking, payment and ledger stay independently deployable. One slow or failed service does not hold locks in the others, and we can still work with a payment provider that cannot do 2PC.
+
+   **What we pay:** There is no atomic rollback and no isolation. For a short time John can be charged while his booking still shows `pending_payment`, and other readers can see that in-between state. We have to write and test a compensation for every step, and we accept eventual consistency. We also take on the recovery machinery that the orchestrator needs.
+
+2. **The outbox pattern with a polling worker**
+
+   Whenever a service changes data, it writes an event row to an outbox table in the same transaction. A relay worker then polls that table at a fixed interval and publishes each event to RabbitMQ, where the notification, audit and orchestrator consumers pick it up.
+
+   **What we gain:** The database write and the event can never drift apart. We avoid the dual-write problem, where the data is saved but the event is lost, or the event goes out for data that was rolled back.
+
+   **What we pay:** Polling adds latency, because an event waits for the next poll. We also take on an extra table to clean up and a relay worker to run and monitor. Delivery is at-least-once, so every consumer has to handle duplicates.
+
+3. **Orchestration instead of choreography**
+
+   One orchestrator owns the whole booking-payment flow. It calls each service in order, records its progress in the saga table, pauses while it waits for the webhook, and runs compensation when something fails. With choreography, each service would react to the events of the others, and nobody would own the flow.
+
+   **What we gain:** The flow lives in one place, so it is easy to follow, observe and debug. When someone asks "where is this booking stuck?", we answer by reading one row.
+
+   **What we pay:** The orchestrator becomes a critical dependency with failure modes of its own. We need leases, a sweeper, fencing tokens and an attempt cap to recover it, as we saw in Case 6. That is a lot of failure handling that choreography would not ask of us.
+
+4. **Time-boxed holds (10 minutes)**
+
+   When John reservs a room creates a hold, it creates it with an `expires_at` column value. If payment does not complete in time, the expiry worker marks the booking `expired` and restores the availability count.
+
+   **What we gain:** Unpaid rooms go back into inventory on their own, so an abandoned checkout does not cost the seller a sale.
+
+   **What we pay:** Slow but legitimate payers can still lose their room, and a webhook can arrive after the hold has been released, as in Case 4. So we need a late-payment policy: reconfirm if the room is free, and refund if it is not. A longer hold is kinder to slow payers, but it blocks the inventory for longer.
+
 
 ## Designing for Failure, Not Around It
 
